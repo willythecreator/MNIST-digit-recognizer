@@ -1,0 +1,383 @@
+import tkinter as tk
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image, ImageDraw, ImageTk
+
+from train import Net
+
+BG = "#000000"
+FG = "#33ff33"
+DIM = "#0a7a0a"
+SCAN = "#031a03"
+FONT = "Consolas"
+
+CANVAS = 280   # drawing area in pixels
+R = 10         # brush radius
+CELL = 6       # screen pixels per MNIST pixel in the preview
+GW, GH = 1120, 700 # network graph canvas size
+
+# name, shape label, nodes drawn, real size
+LAYERS = [
+    ("INPUT", "1 x 28 x 28", 1, 1),
+    ("CONV1", "32 @ 28x28", 8, 32),
+    ("CONV2", "64 @ 14x14", 8, 64),
+    ("FC1", "128", 16, 128),
+    ("OUTPUT", "10", 10, 10),
+]
+
+def preprocess(img):
+    """Turn the drawn image into an MNIST-style 28x28 array (white on black)."""
+    bbox = img.getbbox()
+    if bbox is None:
+        return None
+
+    img = img.crop(bbox)
+    w, h = img.size
+    scale = 20.0 / max(w, h)
+    img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+
+    canvas = Image.new("L", (28, 28), 0)
+    canvas.paste(img, ((28 - img.width) // 2, (28 - img.height) // 2))
+    arr = np.asarray(canvas, dtype=np.float32) / 255.0
+
+    total = arr.sum()
+    ys, xs = np.indices(arr.shape)
+    cy = (ys * arr).sum() / total
+    cx = (xs * arr).sum() / total
+    arr = np.roll(arr, (int(round(13.5 - cy)), int(round(13.5 - cx))), axis=(0, 1))
+    return arr
+
+
+def shade(v):
+    """Intensity 0..1 -> phosphor green."""
+    g = int(v * 255)
+    return f"#{int(g * 0.1):02x}{g:02x}{int(g * 0.2):02x}"
+
+def shade_neg(v):
+    g = int(v * 255)
+    return f"#{g:02x}{int(g * 0.15):02x}{int(g * 0.15):02x}"
+
+# Tile N small maps (N x H x W, values 0..1) into one image grid
+def mosaic(maps, rows, cols, pad=1):
+    n, h, w = maps.shape
+    out = np.zeros((rows * (h + pad) + pad, cols * (w + pad) + pad), dtype=np.float32)
+    for i in range(n):
+        r, c = divmod(i, cols)
+        y, x = pad + r * (h + pad), pad + c * (w + pad)
+        out[y:y + h, x:x + w] = maps[i]
+    return out
+
+def to_green(arr, scale):
+    g = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
+    rgb = np.zeros(arr.shape + (3,), dtype=np.uint8)
+    rgb[..., 0] = g // 10
+    rgb[..., 1] = g
+    rgb[..., 2] = g // 5
+    img = Image.fromarray(rgb, "RGB")
+    return img.resize((img.width * scale, img.height * scale), Image.NEAREST)
+
+
+def make_button(parent, text, cmd):
+    b = tk.Button(parent, text=text, command=cmd, bg=BG, fg=FG,
+                  activebackground=FG, activeforeground=BG, relief="flat", bd=0,
+                  highlightthickness=1, highlightbackground=FG, highlightcolor=FG,
+                  font=(FONT, 11, "bold"), padx=12, pady=4, cursor="hand2")
+    b.bind("<Enter>", lambda e: b.config(bg=FG, fg=BG))
+    b.bind("<Leave>", lambda e: b.config(bg=BG, fg=FG))
+    return b
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.model = Net()
+        self.model.load_state_dict(torch.load("mnist_cnn.pt", map_location="cpu"))
+        self.model.eval()
+
+        root.title("MNIST_RECOGNIZER")
+        root.configure(bg=BG)
+        root.state("zoomed") # maximized: fills a 1920x1080 screen minnus the taskbar
+        root.bind("<F11>", lambda e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
+        root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
+
+        tk.Label(root, text="> MNIST_RECOGNIZER.EXE", font=(FONT, 16, "bold"),
+                 fg=FG, bg=BG).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 0))
+        tk.Label(root, text="  cnn // pytorch // 99.3% test acc", font=(FONT, 10),
+                 fg=DIM, bg=BG).grid(row=1, column=0, columnspan=2, sticky="w", padx=16)
+
+        left = tk.Frame(root, bg=BG)
+        left.grid(row=2, column=0, padx=16, pady=12, sticky="n")
+        tk.Label(left, text="[ INPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
+
+        border = tk.Frame(left, bg=FG, padx=2, pady=2)
+        border.pack(pady=(4, 0))
+        self.canvas = tk.Canvas(border, width=CANVAS, height=CANVAS, bg=BG,
+                                highlightthickness=0, cursor="crosshair")
+        self.canvas.pack()
+        for y in range(0, CANVAS, 4):   # CRT scanlines, drawn above the strokes
+            self.canvas.create_line(0, y, CANVAS, y, fill=SCAN, tags="scan")
+
+        tk.Label(left, text="draw with mouse | right-click or [C] = clear",
+                 font=(FONT, 9), fg=DIM, bg=BG).pack(anchor="w", pady=(4, 0))
+
+        self.img = Image.new("L", (CANVAS, CANVAS), 0)
+        self.draw = ImageDraw.Draw(self.img)
+        self.last = None
+
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.paint)
+        self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "last", None))
+        self.canvas.bind("<Button-3>", lambda e: self.clear())
+        root.bind("<c>", lambda e: self.clear())
+
+        right = tk.Frame(root, bg=BG)
+        right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
+        tk.Label(right, text="[ OUTPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
+
+        top = tk.Frame(right, bg=BG)
+        top.pack(anchor="w", pady=(4, 0))
+
+        pborder = tk.Frame(top, bg=FG, padx=2, pady=2)
+        pborder.pack(side="left")
+        self.preview = tk.Canvas(pborder, width=28 * CELL, height=28 * CELL, bg=BG,
+                                 highlightthickness=0)
+        self.preview.pack()
+        self.cells = []
+        for r in range(28):
+            for c in range(28):
+                self.cells.append(self.preview.create_rectangle(
+                    c * CELL, r * CELL, (c + 1) * CELL, (r + 1) * CELL, fill=BG, outline=""))
+
+        info = tk.Frame(top, bg=BG)
+        info.pack(side="left", padx=16)
+        self.digit = tk.Label(info, text="_", font=(FONT, 80, "bold"), fg=FG, bg=BG, width=2)
+        self.digit.pack()
+        self.conf = tk.Label(info, text="CONF --", font=(FONT, 11), fg=DIM, bg=BG)
+        self.conf.pack()
+
+        tk.Label(right, text="28x28 // what the network sees", font=(FONT, 9),
+                 fg=DIM, bg=BG).pack(anchor="w", pady=(2, 8))
+
+        self.out = tk.Text(right, width=34, height=10, bg=BG, fg=DIM, font=(FONT, 11),
+                           bd=0, highlightthickness=0, state="disabled", cursor="arrow")
+        self.out.tag_configure("best", foreground=FG, font=(FONT, 11, "bold"))
+        self.out.pack(anchor="w")
+
+        make_button(right, "[ CLEAR ]", self.clear).pack(anchor="w", pady=(10, 0))
+
+        # features maps
+        fm = tk.Frame(root, bg=BG)
+        fm.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="w")
+        tk.Label(fm, text="[ CONV1 : 32 FILTERS ]", font=(FONT, 10, "bold"),
+                 fg=FG, bg=BG).grid(row=0, column=0, sticky="w")
+        tk.Label(fm, text="[ CONV2 : 64 FILTERS ]", font=(FONT, 10, "bold"),
+                 fg=FG, bg=BG).grid(row=0, column=1, sticky="w", padx=(16, 0))
+        self.fm1 = tk.Label(fm, bg=BG, bd=0)
+        self.fm1.grid(row=1, column=0, sticky="nw")
+        self.fm2 = tk.Label(fm, bg=BG, bd=0)
+        self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
+
+        self.build_graph()
+
+        self.msg = "> awaiting input"
+        self.cursor_on = True
+        self.status = tk.Label(root, text=self.msg, font=(FONT, 11), fg=FG, bg=BG, anchor="w")
+        self.status.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
+        self.blink()
+
+    def on_press(self, e):
+        self.last = None
+        self.paint(e)
+
+    def paint(self, e):
+        x, y = e.x, e.y
+        x0, y0 = self.last if self.last else (x, y)
+        self.canvas.create_line(x0, y0, x, y, width=2 * R, fill=FG,
+                                capstyle=tk.ROUND, tags="stroke")
+        self.canvas.tag_raise("scan")
+        self.draw.line([x0, y0, x, y], fill=255, width=2 * R)
+        self.draw.ellipse([x - R, y - R, x + R, y + R], fill=255)
+        self.last = (x, y)
+        self.predict()
+
+    def clear(self):
+        self.canvas.delete("stroke")
+        self.draw.rectangle([0, 0, CANVAS, CANVAS], fill=0)
+        for item in self.cells:
+            self.preview.itemconfig(item, fill=BG)
+        self.digit.config(text="_")
+        self.conf.config(text="CONF --")
+        self.out.config(state="normal")
+        self.out.delete("1.0", "end")
+        self.out.config(state="disabled")
+        self.fm1.config(image="")
+        self.fm2.config(image="")
+        self.reset_graph()
+        self.msg = "> buffer cleared"
+
+    def predict(self):
+        arr = preprocess(self.img)
+        if arr is None:
+            return
+        x = torch.from_numpy((arr - 0.1307) / 0.3081).float()[None, None]
+        with torch.no_grad():
+            out, a1, a2 = self.model(x, return_maps=True)
+            probs = F.softmax(out, dim=1)[0].numpy()
+        self.show(arr, probs)
+        self.show_maps(a1, a2)
+        self.show_graph(a1, a2, probs)
+
+    def show_maps(self, a1, a2):
+        m1 = a1[0].numpy() # 32 x 28 x 28
+        m2 = a2[0].numpy() # 64 x 14 x 14
+
+        # normalize each map on its own so weak filters are still visible
+        m1 = m1 / (m1.max(axis=(1, 2), keepdims=True) + 1e-6)
+        m2 = m2 / (m2.max(axis=(1, 2), keepdims=True) + 1e-6)
+        self.img1 = ImageTk.PhotoImage(to_green(mosaic(m1, 4, 8), 2))
+        self.img2 = ImageTk.PhotoImage(to_green(mosaic(m2, 8, 8), 2))
+        self.fm1.config(image=self.img1)
+        self.fm2.config(image=self.img2)
+
+    def build_graph(self):
+        self.g = tk.Canvas(self.root, width=GW, height=GH, bg=BG,
+                           highlightthickness=1, highlightbackground=FG)
+        self.g.grid(row=2, column=2, rowspan=2, padx=(0, 16), pady=12, sticky="n")
+        self.g.create_text(8, 8, text="[ NETWORK GRAPH ]", fill=FG, anchor="nw",
+                           font=(FONT, 11, "bold"))
+
+        # node positions + layer headers
+        xs = [100 + i * 230 for i in range(len(LAYERS))]
+        self.pos = []
+        for li, (name, shape, shown, total) in enumerate(LAYERS):
+            gap = min(60, 520 / max(shown - 1, 1))
+            y0 = 380 - gap * (shown - 1) / 2
+            self.pos.append([(xs[li], y0 + k * gap) for k in range(shown)])
+            self.g.create_text(xs[li], 44, text=name, fill=FG, font=(FONT, 12, "bold"))
+            self.g.create_text(xs[li], 62, text=shape, fill=DIM, font=(FONT, 9))
+            if shown < total:
+                self.g.create_text(xs[li], GH - 20, text=f"top {shown} of {total}",
+                                   fill=DIM, font=(FONT, 9))
+
+        # edges first, so the nodes are drawn on top of them
+        self.edges = []   # edges[p][i][j]: node i of layer p, node j of layer p+1
+        for p in range(len(LAYERS) - 1):
+            grid = []
+            for (x1, y1) in self.pos[p]:
+                grid.append([self.g.create_line(x1, y1, x2, y2, fill=SCAN)
+                             for (x2, y2) in self.pos[p + 1]])
+            self.edges.append(grid)
+
+        # nodes + small labels
+        last = len(LAYERS) - 1
+        self.nodes, self.tags = [], []
+        for li, pts in enumerate(self.pos):
+            r = 14 if li == 0 else 10
+            ids, tg = [], []
+            for k, (x, y) in enumerate(pts):
+                ids.append(self.g.create_oval(x - r, y - r, x + r, y + r,
+                                              fill=BG, outline=DIM, width=2))
+                if li == last:
+                    tg.append(self.g.create_text(x + r + 8, y, text=str(k), fill=DIM,
+                                                 font=(FONT, 11, "bold"), anchor="w"))
+                else:
+                    tg.append(self.g.create_text(x - r - 8, y, text="", fill=DIM,
+                                                 font=(FONT, 8), anchor="e"))
+            self.nodes.append(ids)
+            self.tags.append(tg)
+
+    def show_graph(self, a1, a2, probs):
+        with torch.no_grad():
+            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy()  # 128
+        c1 = a1[0].mean(dim=(1, 2)).numpy() # 32 values: mean activation per filter
+        c2 = a2[0].mean(dim=(1, 2)).numpy() # 64
+
+        def top(v, k):
+            return sorted(int(i) for i in np.argsort(v)[-k:])
+
+        i1, i2, i3 = top(c1, 8), top(c2, 8), top(h, 16)
+        acts = [
+            np.array([1.0]),
+            c1[i1] / (c1.max() + 1e-6),
+            c2[i2] / (c2.max() + 1e-6),
+            h[i3] / (h.max() + 1e-6),
+            probs,
+        ]
+
+        # edge strengths: signal strength, except FC1, OUTPUT which uses real weights
+        mats = [np.outer(acts[p], acts[p + 1]) for p in range(3)]
+        W = self.model.fc2.weight.detach().numpy() # 10 x 128
+        mats.append(h[i3][:, None] * W[:, i3].T) # 16 x 10, signed
+
+        for p, mat in enumerate(mats):
+            mat = mat / (np.abs(mat).max() + 1e-9)
+            for i, row in enumerate(mat):
+                for j, s in enumerate(row):
+                    a = 0.08 + 0.92 * min(abs(float(s)), 1.0) ** 0.7
+                    col = shade(a) if s >= 0 else shade_neg(a)
+                    self.g.itemconfig(self.edges[p][i][j], fill=col,
+                                      width=2 if a > 0.6 else 1)
+
+        for li, vec in enumerate(acts):
+            for k, a in enumerate(vec):
+                a = float(a)
+                self.g.itemconfig(self.nodes[li][k], fill=shade(a * 0.85),
+                                  outline=FG if a > 0.5 else DIM)
+
+        for k, f in enumerate(i1):
+            self.g.itemconfig(self.tags[1][k], text=f"f{f:02d}")
+        for k, f in enumerate(i2):
+            self.g.itemconfig(self.tags[2][k], text=f"f{f:02d}")
+        for k, f in enumerate(i3):
+            self.g.itemconfig(self.tags[3][k], text=f"n{f:03d}")
+
+        best = int(probs.argmax())
+        for k in range(10):
+            self.g.itemconfig(self.tags[4][k], text=f"{k}  {probs[k] * 100:5.1f}%",
+                              fill=FG if k == best else DIM)
+
+    def reset_graph(self):
+        for grid in self.edges:
+            for row in grid:
+                for e in row:
+                    self.g.itemconfig(e, fill=SCAN, width=1)
+        for ids in self.nodes:
+            for n in ids:
+                self.g.itemconfig(n, fill=BG, outline=DIM)
+        for li in range(len(self.tags) - 1):
+            for t in self.tags[li]:
+                self.g.itemconfig(t, text="")
+        for k, t in enumerate(self.tags[-1]):
+            self.g.itemconfig(t, text=str(k), fill=DIM)
+
+    def show(self, arr, probs):
+        best = int(probs.argmax())
+
+        for item, v in zip(self.cells, arr.flatten()):
+            self.preview.itemconfig(item, fill=shade(float(v)))
+
+        self.digit.config(text=str(best))
+        self.conf.config(text=f"CONF {probs[best] * 100:.1f}%")
+
+        self.out.config(state="normal")
+        self.out.delete("1.0", "end")
+        for i, p in enumerate(probs):
+            n = int(round(p * 20))
+            line = f"{i} {'█' * n}{'░' * (20 - n)} {p * 100:5.1f}%\n"
+            self.out.insert("end", line, "best" if i == best else "")
+        self.out.config(state="disabled")
+
+        self.msg = f"> inference ok :: class={best} p={probs[best]:.3f}"
+
+    def blink(self):
+        self.cursor_on = not self.cursor_on
+        self.status.config(text=self.msg + (" █" if self.cursor_on else "  "))
+        self.root.after(500, self.blink)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
