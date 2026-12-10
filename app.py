@@ -1,5 +1,8 @@
 import tkinter as tk
 
+import os
+import time
+import tkinter as tk
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -17,6 +20,8 @@ CANVAS = 280   # drawing area in pixels
 R = 10         # brush radius
 CELL = 6       # screen pixels per MNIST pixel in the preview
 GW, GH = 1120, 700 # network graph canvas size
+
+SAVE_DIR = "corrections"
 
 # name, shape label, nodes drawn, real size
 LAYERS = [
@@ -119,18 +124,20 @@ class App:
         for y in range(0, CANVAS, 4):   # CRT scanlines, drawn above the strokes
             self.canvas.create_line(0, y, CANVAS, y, fill=SCAN, tags="scan")
 
-        tk.Label(left, text="draw with mouse | right-click or [C] = clear",
-                 font=(FONT, 9), fg=DIM, bg=BG).pack(anchor="w", pady=(4, 0))
+        tk.Label(left, text="draw | right-click or [C] = clear | [0-9] = save drawing as that digit", font=(FONT, 9), fg=DIM, bg=BG, wraplength=CANVAS, justify="left").pack(anchor="w", pady=(4, 0))
 
         self.img = Image.new("L", (CANVAS, CANVAS), 0)
         self.draw = ImageDraw.Draw(self.img)
-        self.last = None
+        self.last = None # last preprocessed 28x28 array, used when saving a sample
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.paint)
         self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "last", None))
         self.canvas.bind("<Button-3>", lambda e: self.clear())
         root.bind("<c>", lambda e: self.clear())
+
+        for d in "0123456789":
+            root.bind(d, lambda e, d=d: self.save_sample(int(d)))
 
         right = tk.Frame(root, bg=BG)
         right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
@@ -180,6 +187,7 @@ class App:
         self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
 
         self.build_graph()
+        self.cur = None
 
         self.msg = "> awaiting input"
         self.cursor_on = True
@@ -217,10 +225,23 @@ class App:
         self.reset_graph()
         self.msg = "> buffer cleared"
 
+    def save_sample(self, label):
+        if self.cur is None:
+            self.msg = "> nothing to save, draw a digit first"
+            return
+        folder = os.path.join(SAVE_DIR, str(label))
+        os.makedirs(folder, exist_ok=True)
+        name = f"{int(time.time() * 1000)}.png"
+        Image.fromarray((self.cur * 255).astype(np.uint8)).save(os.path.join(folder, name))
+        total = sum(len(files) for _, _, files in os.walk(SAVE_DIR))
+        self.clear()
+        self.msg = f"> saved as '{label}' :: {total} samples in {SAVE_DIR}/"
+
     def predict(self):
         arr = preprocess(self.img)
         if arr is None:
             return
+        self.cur = arr
         x = torch.from_numpy((arr - 0.1307) / 0.3081).float()[None, None]
         with torch.no_grad():
             out, a1, a2 = self.model(x, return_maps=True)
