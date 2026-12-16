@@ -1,13 +1,13 @@
-import tkinter as tk
-
 import os
 import time
 import tkinter as tk
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageTk
 
+from attack import fgsm
 from train import Net
 
 BG = "#000000"
@@ -16,12 +16,11 @@ DIM = "#0a7a0a"
 SCAN = "#031a03"
 FONT = "Consolas"
 
-CANVAS = 280   # drawing area in pixels
-R = 10         # brush radius
-CELL = 6       # screen pixels per MNIST pixel in the preview
-GW, GH = 1120, 700 # network graph canvas size
-
+CANVAS = 280 # drawing area in pixels
+R = 10 # brush radius
+CELL = 6 # screen pixels per MNIST pixel in the preview
 SAVE_DIR = "corrections"
+GW, GH = 1120, 700 # network graph canvas size
 
 # name, shape label, nodes drawn, real size
 LAYERS = [
@@ -31,6 +30,7 @@ LAYERS = [
     ("FC1", "128", 16, 128),
     ("OUTPUT", "10", 10, 10),
 ]
+
 
 def preprocess(img):
     """Turn the drawn image into an MNIST-style 28x28 array (white on black)."""
@@ -60,12 +60,14 @@ def shade(v):
     g = int(v * 255)
     return f"#{int(g * 0.1):02x}{g:02x}{int(g * 0.2):02x}"
 
+
 def shade_neg(v):
     g = int(v * 255)
     return f"#{g:02x}{int(g * 0.15):02x}{int(g * 0.15):02x}"
 
-# Tile N small maps (N x H x W, values 0..1) into one image grid
+
 def mosaic(maps, rows, cols, pad=1):
+    """Tile N small maps (N x H x W, values 0..1) into one image grid."""
     n, h, w = maps.shape
     out = np.zeros((rows * (h + pad) + pad, cols * (w + pad) + pad), dtype=np.float32)
     for i in range(n):
@@ -73,6 +75,7 @@ def mosaic(maps, rows, cols, pad=1):
         y, x = pad + r * (h + pad), pad + c * (w + pad)
         out[y:y + h, x:x + w] = maps[i]
     return out
+
 
 def to_green(arr, scale):
     g = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
@@ -103,15 +106,17 @@ class App:
 
         root.title("MNIST_RECOGNIZER")
         root.configure(bg=BG)
-        root.state("zoomed") # maximized: fills a 1920x1080 screen minnus the taskbar
+        root.state("zoomed") # maximized: fills a 1920x1080 screen minus the taskbar
         root.bind("<F11>", lambda e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
         root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
 
+        # header
         tk.Label(root, text="> MNIST_RECOGNIZER.EXE", font=(FONT, 16, "bold"),
                  fg=FG, bg=BG).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 0))
-        tk.Label(root, text="  cnn // pytorch // 99.3% test acc", font=(FONT, 10),
+        tk.Label(root, text="  cnn // pytorch // mnist", font=(FONT, 10),
                  fg=DIM, bg=BG).grid(row=1, column=0, columnspan=2, sticky="w", padx=16)
 
+        # left: input
         left = tk.Frame(root, bg=BG)
         left.grid(row=2, column=0, padx=16, pady=12, sticky="n")
         tk.Label(left, text="[ INPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
@@ -121,24 +126,28 @@ class App:
         self.canvas = tk.Canvas(border, width=CANVAS, height=CANVAS, bg=BG,
                                 highlightthickness=0, cursor="crosshair")
         self.canvas.pack()
-        for y in range(0, CANVAS, 4):   # CRT scanlines, drawn above the strokes
+        for y in range(0, CANVAS, 4): # CRT scanlines, drawn above the strokes
             self.canvas.create_line(0, y, CANVAS, y, fill=SCAN, tags="scan")
 
-        tk.Label(left, text="draw | right-click or [C] = clear | [0-9] = save drawing as that digit", font=(FONT, 9), fg=DIM, bg=BG, wraplength=CANVAS, justify="left").pack(anchor="w", pady=(4, 0))
+        tk.Label(left, text="draw | right-click or [C] = clear | [0-9] = save drawing as that digit",
+                 font=(FONT, 9), fg=DIM, bg=BG, wraplength=CANVAS,
+                 justify="left").pack(anchor="w", pady=(4, 0))
 
         self.img = Image.new("L", (CANVAS, CANVAS), 0)
         self.draw = ImageDraw.Draw(self.img)
-        self.last = None # last preprocessed 28x28 array, used when saving a sample
+        self.last = None
+        self.cur = None # last preprocessed 28x28 array, used when saving a sample
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.paint)
         self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "last", None))
         self.canvas.bind("<Button-3>", lambda e: self.clear())
         root.bind("<c>", lambda e: self.clear())
-
+        root.bind("<a>", lambda e: self.attack())
         for d in "0123456789":
             root.bind(d, lambda e, d=d: self.save_sample(int(d)))
 
+        # right: output
         right = tk.Frame(root, bg=BG)
         right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
         tk.Label(right, text="[ OUTPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
@@ -172,9 +181,17 @@ class App:
         self.out.tag_configure("best", foreground=FG, font=(FONT, 11, "bold"))
         self.out.pack(anchor="w")
 
-        make_button(right, "[ CLEAR ]", self.clear).pack(anchor="w", pady=(10, 0))
+        row = tk.Frame(right, bg=BG)
+        row.pack(anchor="w", pady=(10, 0))
+        make_button(row, "[ CLEAR ]", self.clear).pack(side="left")
+        make_button(row, "[ ATTACK ]", self.attack).pack(side="left", padx=8)
+        self.eps = tk.DoubleVar(value=0.15)
+        tk.Scale(right, from_=0.0, to=0.4, resolution=0.01, orient="horizontal",
+                 variable=self.eps, label="FGSM eps", length=260, bg=BG, fg=FG,
+                 troughcolor=SCAN, highlightthickness=0, bd=0,
+                 activebackground=FG, font=(FONT, 9)).pack(anchor="w", pady=(6, 0))
 
-        # features maps
+        # feature maps
         fm = tk.Frame(root, bg=BG)
         fm.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="w")
         tk.Label(fm, text="[ CONV1 : 32 FILTERS ]", font=(FONT, 10, "bold"),
@@ -186,15 +203,17 @@ class App:
         self.fm2 = tk.Label(fm, bg=BG, bd=0)
         self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
 
+        # network graph (right side, rows 2-3)
         self.build_graph()
-        self.cur = None
 
+        # status line with blinking cursor
         self.msg = "> awaiting input"
         self.cursor_on = True
         self.status = tk.Label(root, text=self.msg, font=(FONT, 11), fg=FG, bg=BG, anchor="w")
         self.status.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
         self.blink()
 
+    # drawing 
     def on_press(self, e):
         self.last = None
         self.paint(e)
@@ -223,6 +242,7 @@ class App:
         self.fm1.config(image="")
         self.fm2.config(image="")
         self.reset_graph()
+        self.cur = None
         self.msg = "> buffer cleared"
 
     def save_sample(self, label):
@@ -237,11 +257,15 @@ class App:
         self.clear()
         self.msg = f"> saved as '{label}' :: {total} samples in {SAVE_DIR}/"
 
+    # inference
     def predict(self):
         arr = preprocess(self.img)
         if arr is None:
             return
         self.cur = arr
+        self.infer(arr)
+
+    def infer(self, arr):
         x = torch.from_numpy((arr - 0.1307) / 0.3081).float()[None, None]
         with torch.no_grad():
             out, a1, a2 = self.model(x, return_maps=True)
@@ -249,11 +273,22 @@ class App:
         self.show(arr, probs)
         self.show_maps(a1, a2)
         self.show_graph(a1, a2, probs)
+        return probs
 
+    def attack(self):
+        if self.cur is None:
+            self.msg = "> draw a digit first"
+            return
+        eps = self.eps.get()
+        adv, orig = fgsm(self.model, self.cur, eps)
+        probs = self.infer(adv)
+        self.msg = (f"> FGSM eps={eps:.2f} :: {orig} -> {int(probs.argmax())} "
+                    f"({probs.max() * 100:.1f}%)")
+
+    # feature maps
     def show_maps(self, a1, a2):
-        m1 = a1[0].numpy() # 32 x 28 x 28
-        m2 = a2[0].numpy() # 64 x 14 x 14
-
+        m1 = a1[0].numpy()   # 32 x 28 x 28
+        m2 = a2[0].numpy()   # 64 x 14 x 14
         # normalize each map on its own so weak filters are still visible
         m1 = m1 / (m1.max(axis=(1, 2), keepdims=True) + 1e-6)
         m2 = m2 / (m2.max(axis=(1, 2), keepdims=True) + 1e-6)
@@ -262,6 +297,7 @@ class App:
         self.fm1.config(image=self.img1)
         self.fm2.config(image=self.img2)
 
+    # network graph
     def build_graph(self):
         self.g = tk.Canvas(self.root, width=GW, height=GH, bg=BG,
                            highlightthickness=1, highlightbackground=FG)
@@ -283,7 +319,7 @@ class App:
                                    fill=DIM, font=(FONT, 9))
 
         # edges first, so the nodes are drawn on top of them
-        self.edges = []   # edges[p][i][j]: node i of layer p, node j of layer p+1
+        self.edges = [] # edges[p][i][j]: node i of layer p -> node j of layer p+1
         for p in range(len(LAYERS) - 1):
             grid = []
             for (x1, y1) in self.pos[p]:
@@ -327,7 +363,7 @@ class App:
             probs,
         ]
 
-        # edge strengths: signal strength, except FC1, OUTPUT which uses real weights
+        # edge strengths: signal strength, except FC1 -> OUTPUT which uses real weights
         mats = [np.outer(acts[p], acts[p + 1]) for p in range(3)]
         W = self.model.fc2.weight.detach().numpy() # 10 x 128
         mats.append(h[i3][:, None] * W[:, i3].T) # 16 x 10, signed
@@ -373,6 +409,7 @@ class App:
         for k, t in enumerate(self.tags[-1]):
             self.g.itemconfig(t, text=str(k), fill=DIM)
 
+    # ---------- output panel ----------
     def show(self, arr, probs):
         best = int(probs.argmax())
 
