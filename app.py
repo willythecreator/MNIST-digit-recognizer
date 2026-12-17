@@ -8,13 +8,10 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageTk
 
 from attack import fgsm
-from train import Net
-
-BG = "#000000"
-FG = "#33ff33"
-DIM = "#0a7a0a"
-SCAN = "#031a03"
-FONT = "Consolas"
+from model import Net
+from preprocess import preprocess
+from theme import BG, DIM, FG, FONT, SCAN, make_button, shade, shade_neg
+from viz import mosaic, to_green
 
 CANVAS = 280 # drawing area in pixels
 R = 10 # brush radius
@@ -32,71 +29,6 @@ LAYERS = [
 ]
 
 
-def preprocess(img):
-    """Turn the drawn image into an MNIST-style 28x28 array (white on black)."""
-    bbox = img.getbbox()
-    if bbox is None:
-        return None
-
-    img = img.crop(bbox)
-    w, h = img.size
-    scale = 20.0 / max(w, h)
-    img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
-
-    canvas = Image.new("L", (28, 28), 0)
-    canvas.paste(img, ((28 - img.width) // 2, (28 - img.height) // 2))
-    arr = np.asarray(canvas, dtype=np.float32) / 255.0
-
-    total = arr.sum()
-    ys, xs = np.indices(arr.shape)
-    cy = (ys * arr).sum() / total
-    cx = (xs * arr).sum() / total
-    arr = np.roll(arr, (int(round(13.5 - cy)), int(round(13.5 - cx))), axis=(0, 1))
-    return arr
-
-
-def shade(v):
-    """Intensity 0..1 -> phosphor green."""
-    g = int(v * 255)
-    return f"#{int(g * 0.1):02x}{g:02x}{int(g * 0.2):02x}"
-
-
-def shade_neg(v):
-    g = int(v * 255)
-    return f"#{g:02x}{int(g * 0.15):02x}{int(g * 0.15):02x}"
-
-
-def mosaic(maps, rows, cols, pad=1):
-    """Tile N small maps (N x H x W, values 0..1) into one image grid."""
-    n, h, w = maps.shape
-    out = np.zeros((rows * (h + pad) + pad, cols * (w + pad) + pad), dtype=np.float32)
-    for i in range(n):
-        r, c = divmod(i, cols)
-        y, x = pad + r * (h + pad), pad + c * (w + pad)
-        out[y:y + h, x:x + w] = maps[i]
-    return out
-
-
-def to_green(arr, scale):
-    g = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
-    rgb = np.zeros(arr.shape + (3,), dtype=np.uint8)
-    rgb[..., 0] = g // 10
-    rgb[..., 1] = g
-    rgb[..., 2] = g // 5
-    img = Image.fromarray(rgb, "RGB")
-    return img.resize((img.width * scale, img.height * scale), Image.NEAREST)
-
-
-def make_button(parent, text, cmd):
-    b = tk.Button(parent, text=text, command=cmd, bg=BG, fg=FG,
-                  activebackground=FG, activeforeground=BG, relief="flat", bd=0,
-                  highlightthickness=1, highlightbackground=FG, highlightcolor=FG,
-                  font=(FONT, 11, "bold"), padx=12, pady=4, cursor="hand2")
-    b.bind("<Enter>", lambda e: b.config(bg=FG, fg=BG))
-    b.bind("<Leave>", lambda e: b.config(bg=BG, fg=FG))
-    return b
-
-
 class App:
     def __init__(self, root):
         self.root = root
@@ -110,7 +42,7 @@ class App:
         root.bind("<F11>", lambda e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
         root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
 
-        # header
+        # header 
         tk.Label(root, text="> MNIST_RECOGNIZER.EXE", font=(FONT, 16, "bold"),
                  fg=FG, bg=BG).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 0))
         tk.Label(root, text="  cnn // pytorch // mnist", font=(FONT, 10),
@@ -136,7 +68,7 @@ class App:
         self.img = Image.new("L", (CANVAS, CANVAS), 0)
         self.draw = ImageDraw.Draw(self.img)
         self.last = None
-        self.cur = None # last preprocessed 28x28 array, used when saving a sample
+        self.cur = None# last preprocessed 28x28 array, used when saving a sample
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.paint)
@@ -147,7 +79,7 @@ class App:
         for d in "0123456789":
             root.bind(d, lambda e, d=d: self.save_sample(int(d)))
 
-        # right: output
+        # right: output 
         right = tk.Frame(root, bg=BG)
         right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
         tk.Label(right, text="[ OUTPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
@@ -203,7 +135,7 @@ class App:
         self.fm2 = tk.Label(fm, bg=BG, bd=0)
         self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
 
-        # network graph (right side, rows 2-3)
+        # network graph (right side, rows 2-3) 
         self.build_graph()
 
         # status line with blinking cursor
@@ -213,7 +145,7 @@ class App:
         self.status.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
         self.blink()
 
-    # drawing 
+    # drawing
     def on_press(self, e):
         self.last = None
         self.paint(e)
@@ -287,8 +219,8 @@ class App:
 
     # feature maps
     def show_maps(self, a1, a2):
-        m1 = a1[0].numpy()   # 32 x 28 x 28
-        m2 = a2[0].numpy()   # 64 x 14 x 14
+        m1 = a1[0].numpy() # 32 x 28 x 28
+        m2 = a2[0].numpy() # 64 x 14 x 14
         # normalize each map on its own so weak filters are still visible
         m1 = m1 / (m1.max(axis=(1, 2), keepdims=True) + 1e-6)
         m2 = m2 / (m2.max(axis=(1, 2), keepdims=True) + 1e-6)
@@ -319,7 +251,7 @@ class App:
                                    fill=DIM, font=(FONT, 9))
 
         # edges first, so the nodes are drawn on top of them
-        self.edges = [] # edges[p][i][j]: node i of layer p -> node j of layer p+1
+        self.edges = []   # edges[p][i][j]: node i of layer p -> node j of layer p+1
         for p in range(len(LAYERS) - 1):
             grid = []
             for (x1, y1) in self.pos[p]:
@@ -347,7 +279,7 @@ class App:
 
     def show_graph(self, a1, a2, probs):
         with torch.no_grad():
-            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy()  # 128
+            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy() # 128
         c1 = a1[0].mean(dim=(1, 2)).numpy() # 32 values: mean activation per filter
         c2 = a2[0].mean(dim=(1, 2)).numpy() # 64
 
@@ -363,7 +295,7 @@ class App:
             probs,
         ]
 
-        # edge strengths: signal strength, except FC1 -> OUTPUT which uses real weights
+        # edge strengths: signal strength, except FC1 to OUTPUT which uses real weights
         mats = [np.outer(acts[p], acts[p + 1]) for p in range(3)]
         W = self.model.fc2.weight.detach().numpy() # 10 x 128
         mats.append(h[i3][:, None] * W[:, i3].T) # 16 x 10, signed
@@ -409,7 +341,7 @@ class App:
         for k, t in enumerate(self.tags[-1]):
             self.g.itemconfig(t, text=str(k), fill=DIM)
 
-    # ---------- output panel ----------
+    # output panel
     def show(self, arr, probs):
         best = int(probs.argmax())
 

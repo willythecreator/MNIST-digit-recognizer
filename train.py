@@ -1,73 +1,16 @@
-import glob
 import os
 import random
 import shutil
 
-import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageFilter
 from torch.utils.data import ConcatDataset, DataLoader
 from torchvision import datasets, transforms
 
-MEAN, STD = 0.1307, 0.3081
+from dataset import RandomThickness, load_corrections, split_corrections
+from model import MEAN, STD, Net
+
 EPOCHS = 15
-
-
-class Net(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(1, 32, 3, padding=1)
-        self.bn1 = nn.BatchNorm2d(32)
-        self.conv2 = nn.Conv2d(32, 64, 3, padding=1)
-        self.bn2 = nn.BatchNorm2d(64)
-        self.fc1 = nn.Linear(64 * 7 * 7, 128)
-        self.fc2 = nn.Linear(128, 10)
-        self.drop = nn.Dropout(0.3)
-
-    def forward(self, x, return_maps=False):
-        a1 = F.relu(self.bn1(self.conv1(x))) # 32 x 28 x 28
-        a2 = F.relu(self.bn2(self.conv2(F.max_pool2d(a1, 2)))) # 64 x 14 x 14
-        x = F.max_pool2d(a2, 2)
-        out = self.fc2(self.drop(F.relu(self.fc1(x.flatten(1)))))
-        if return_maps:
-            return out, a1, a2
-        return out
-
-
-class RandomThickness:
-    """Randomly thicken or thin the strokes, like different brush sizes."""
-
-    def __call__(self, img):
-        r = random.random()
-        if r < 0.25:
-            return img.filter(ImageFilter.MaxFilter(3)) # thicker
-        if r < 0.40:
-            return img.filter(ImageFilter.MinFilter(3)) # thinner
-        return img
-
-
-def load_corrections(folder="corrections"):
-    xs, ys = [], []
-    for label in range(10):
-        for path in glob.glob(os.path.join(folder, str(label), "*.png")):
-            img = Image.open(path).convert("L")
-            xs.append(np.asarray(img, dtype=np.float32) / 255.0)
-            ys.append(label)
-    if not xs:
-        return None, None
-    x = torch.from_numpy(np.stack(xs))[:, None] # N x 1 x 28 x 28
-    y = torch.tensor(ys)
-    return (x - MEAN) / STD, y
-
-
-def split_corrections(x, y, frac=0.2, seed=0):
-    """Same split every time: returns train x, y and held-out x, y."""
-    g = torch.Generator().manual_seed(seed)
-    idx = torch.randperm(len(x), generator=g)
-    n_val = max(1, int(len(x) * frac))
-    return x[idx[n_val:]], y[idx[n_val:]], x[idx[:n_val]], y[idx[:n_val]]
 
 
 def accuracy(model, dl, device):

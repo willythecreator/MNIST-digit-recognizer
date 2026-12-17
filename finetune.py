@@ -1,32 +1,14 @@
-import glob
 import os
 import random
 import shutil
 
-import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from torch.utils.data import ConcatDataset, DataLoader, Subset
 from torchvision import datasets, transforms
 
-from train import Net
-
-MEAN, STD = 0.1307, 0.3081
-
-
-def load_corrections(folder="corrections"):
-    xs, ys = [], []
-    for label in range(10):
-        for path in glob.glob(os.path.join(folder, str(label), "*.png")):
-            img = Image.open(path).convert("L")
-            xs.append(np.asarray(img, dtype=np.float32) / 255.0)
-            ys.append(label)
-    if not xs:
-        return None, None
-    x = torch.from_numpy(np.stack(xs))[:, None]      # N x 1 x 28 x 28
-    y = torch.tensor(ys)
-    return (x - MEAN) / STD, y
+from dataset import load_corrections, split_corrections
+from model import MEAN, STD, Net
 
 
 def acc_tensors(model, x, y):
@@ -56,10 +38,7 @@ def main():
     print(f"{len(x)} saved drawings found")
 
     # hold out 20% of your drawings so the improvement is measured on unseen ones
-    idx = torch.randperm(len(x))
-    n_val = max(1, len(x) // 5)
-    xv, yv = x[idx[:n_val]], y[idx[:n_val]]
-    xt, yt = x[idx[n_val:]], y[idx[n_val:]]
+    xt, yt, xv, yv = split_corrections(x, y)
 
     tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize((MEAN,), (STD,))])
     mnist_train = datasets.MNIST("data", train=True, download=True, transform=tf)
