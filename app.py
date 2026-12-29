@@ -19,7 +19,7 @@ CANVAS = 280 # drawing area in pixels
 R = 10 # brush radius
 CELL = 6 # screen pixels per MNIST pixel in the preview
 SAVE_DIR = os.path.join(HERE, "corrections")
-GW, GH = 1120, 700 # network graph canvas size
+GW, GH = 1120, 700 # network graph canvas size (GW is the maximum, it shrinks on small screens)
 TL_SHOW, TL_W, TL_H = 4, 71, 100 # stroke timeline: cards shown, card width, card height
 
 # name, shape label, nodes drawn, real size
@@ -35,13 +35,14 @@ LAYERS = [
 class App:
     def __init__(self, root):
         self.root = root
+        root.tk.call("tk", "scaling", 96 / 72) # fonts sized as at 100% Windows scaling
         self.model = Net()
         self.model.load_state_dict(torch.load(os.path.join(HERE, "mnist_cnn.pt"), map_location="cpu"))
         self.model.eval()
 
         root.title("MNIST_RECOGNIZER")
         root.configure(bg=BG)
-        root.state("zoomed") # maximized: fills a 1920x1080 screen minus the taskbar
+        root.state("zoomed") # maximized
         root.bind("<F11>", lambda e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
         root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
 
@@ -53,11 +54,11 @@ class App:
 
         # left: input
         left = tk.Frame(root, bg=BG)
-        left.grid(row=2, column=0, padx=16, pady=12, sticky="n")
+        left.grid(row=2, column=0, padx=16, pady=12, sticky="nw")
         tk.Label(left, text="[ INPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
 
         border = tk.Frame(left, bg=FG, padx=2, pady=2)
-        border.pack(pady=(4, 0))
+        border.pack(pady=(4, 0), anchor="w")
         self.canvas = tk.Canvas(border, width=CANVAS, height=CANVAS, bg=BG,
                                 highlightthickness=0, cursor="crosshair")
         self.canvas.pack()
@@ -96,7 +97,7 @@ class App:
 
         # right: output
         right = tk.Frame(root, bg=BG)
-        right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
+        right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="nw")
         tk.Label(right, text="[ OUTPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
 
         top = tk.Frame(right, bg=BG)
@@ -139,18 +140,23 @@ class App:
                  activebackground=FG, font=(FONT, 9)).pack(anchor="w", pady=(6, 0))
 
         # feature maps
+        # blank placeholders have the final size, so the layout never changes while drawing
+        self.blank1 = ImageTk.PhotoImage(Image.new("RGB", (466, 234), BG))
+        self.blank2 = ImageTk.PhotoImage(Image.new("RGB", (242, 242), BG))
         fm = tk.Frame(root, bg=BG)
-        fm.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="w")
+        fm.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="nw")
         tk.Label(fm, text="[ CONV1 : 32 FILTERS ]", font=(FONT, 10, "bold"),
                  fg=FG, bg=BG).grid(row=0, column=0, sticky="w")
         tk.Label(fm, text="[ CONV2 : 64 FILTERS ]", font=(FONT, 10, "bold"),
                  fg=FG, bg=BG).grid(row=0, column=1, sticky="w", padx=(16, 0))
-        self.fm1 = tk.Label(fm, bg=BG, bd=0)
+        self.fm1 = tk.Label(fm, image=self.blank1, bg=BG, bd=0)
         self.fm1.grid(row=1, column=0, sticky="nw")
-        self.fm2 = tk.Label(fm, bg=BG, bd=0)
+        self.fm2 = tk.Label(fm, image=self.blank2, bg=BG, bd=0)
         self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
 
         # network graph (right side, rows 2-3)
+        # width = what is left of the screen after the two left columns
+        self.gw = max(560, min(GW, root.winfo_screenwidth() - 790))
         self.build_graph()
 
         # status line with blinking cursor
@@ -190,8 +196,8 @@ class App:
         self.out.config(state="normal")
         self.out.delete("1.0", "end")
         self.out.config(state="disabled")
-        self.fm1.config(image="")
-        self.fm2.config(image="")
+        self.fm1.config(image=self.blank1)
+        self.fm2.config(image=self.blank2)
         self.reset_graph()
         self.cur = None
         self.strokes = []
@@ -285,14 +291,16 @@ class App:
 
     # network graph
     def build_graph(self):
-        self.g = tk.Canvas(self.root, width=GW, height=GH, bg=BG,
+        self.g = tk.Canvas(self.root, width=self.gw, height=GH, bg=BG,
                            highlightthickness=1, highlightbackground=FG)
-        self.g.grid(row=2, column=2, rowspan=2, padx=(0, 16), pady=12, sticky="n")
+        self.g.grid(row=2, column=2, rowspan=2, padx=(0, 16), pady=12, sticky="nw")
         self.g.create_text(8, 8, text="[ NETWORK GRAPH ]", fill=FG, anchor="nw",
                            font=(FONT, 11, "bold"))
 
-        # node positions + layer headers
-        xs = [100 + i * 230 for i in range(len(LAYERS))]
+        # node positions + layer headers (columns spread over the available width)
+        left_margin, right_margin = 70, 120 # right side leaves room for the output labels
+        step = (self.gw - left_margin - right_margin) / (len(LAYERS) - 1)
+        xs = [left_margin + i * step for i in range(len(LAYERS))]
         self.pos = []
         for li, (name, shape, shown, total) in enumerate(LAYERS):
             gap = min(60, 520 / max(shown - 1, 1))
@@ -333,7 +341,7 @@ class App:
 
     def show_graph(self, a1, a2, probs):
         with torch.no_grad():
-            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy()  # 128
+            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy() # 128
         c1 = a1[0].mean(dim=(1, 2)).numpy() # 32 values: mean activation per filter
         c2 = a2[0].mean(dim=(1, 2)).numpy() # 64
 
@@ -349,7 +357,7 @@ class App:
             probs,
         ]
 
-        # edge strengths: signal strength, except FC1 -> OUTPUT which uses real weights
+        # edge strengths: signal strength, except FC1, OUTPUT which uses real weights
         mats = [np.outer(acts[p], acts[p + 1]) for p in range(3)]
         W = self.model.fc2.weight.detach().numpy() # 10 x 128
         mats.append(h[i3][:, None] * W[:, i3].T) # 16 x 10, signed
@@ -422,6 +430,11 @@ class App:
 
 
 if __name__ == "__main__":
+    try: # Windows: use real pixels instead of letting Windows stretch (and crop) the window
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
     root = tk.Tk()
     App(root)
     root.mainloop()
