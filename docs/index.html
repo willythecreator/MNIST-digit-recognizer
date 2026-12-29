@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MNIST_RECOGNIZER</title>
+<style>
+  :root { --bg: #000; --fg: #33ff33; --dim: #0a7a0a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+         font-family: Consolas, "Courier New", monospace; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; margin-bottom: 16px; }
+  .label { font-weight: bold; font-size: 14px; margin-bottom: 4px; }
+  .hint { color: var(--dim); font-size: 11px; margin: 4px 0 8px; max-width: 284px; }
+  .frame { border: 2px solid var(--fg); display: inline-block; position: relative; line-height: 0; }
+  .frame.scan::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(to bottom, transparent 0, transparent 3px,
+                                          rgba(0, 24, 0, .7) 3px, rgba(0, 24, 0, .7) 4px); }
+  #draw { width: 280px; height: 280px; touch-action: none; cursor: crosshair; background: #000; }
+  #prev { width: 168px; height: 168px; image-rendering: pixelated; background: #000; }
+  #m1, #m2 { image-rendering: pixelated; background: #000; }
+  .out { display: flex; gap: 16px; align-items: center; }
+  #digit { font-size: 96px; font-weight: bold; line-height: 1; text-align: center; min-width: 80px; }
+  #conf { color: var(--dim); font-size: 13px; text-align: center; }
+  #bars { margin: 8px 0 0; font-family: inherit; font-size: 14px; color: var(--dim); }
+  #bars .best { color: var(--fg); font-weight: bold; }
+  button { background: var(--bg); color: var(--fg); border: 1px solid var(--fg); font: bold 14px inherit;
+           font-family: inherit; padding: 6px 14px; cursor: pointer; }
+  button:hover { background: var(--fg); color: var(--bg); }
+  #status { margin-top: 8px; font-size: 14px; }
+  #status::after { content: " █"; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+  <h1>&gt; MNIST_RECOGNIZER.EXE</h1>
+  <div class="sub">cnn // onnx runtime web // runs 100% in your browser</div>
+
+  <div class="row">
+    <div>
+      <div class="label">[ INPUT ]</div>
+      <div class="frame scan"><canvas id="draw" width="280" height="280"></canvas></div>
+      <div class="hint">draw with mouse or finger | [C] or the button = clear</div>
+      <button id="clear">[ CLEAR ]</button>
+    </div>
+    <div>
+      <div class="label">[ OUTPUT ]</div>
+      <div class="out">
+        <div class="frame"><canvas id="prev" width="28" height="28"></canvas></div>
+        <div><div id="digit">_</div><div id="conf">CONF --</div></div>
+      </div>
+      <div class="hint">28x28 // what the network sees</div>
+      <pre id="bars"></pre>
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <div class="label">[ CONV1 : 32 FILTERS ]</div>
+      <div class="frame"><canvas id="m1"></canvas></div>
+    </div>
+    <div>
+      <div class="label">[ CONV2 : 64 FILTERS ]</div>
+      <div class="frame"><canvas id="m2"></canvas></div>
+    </div>
+  </div>
+
+  <div id="status">&gt; loading model</div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const MEAN = 0.1307, STD = 0.3081, R = 10;
+const $ = (id) => document.getElementById(id);
+const setStatus = (t) => { $("status").textContent = t; };
+
+// visible canvas (green strokes) + hidden buffer (white strokes, what the model sees)
+const drawC = $("draw"), dctx = drawC.getContext("2d");
+const buf = document.createElement("canvas");
+buf.width = 280; buf.height = 280;
+const bctx = buf.getContext("2d");
+
+function resetCanvases() {
+  dctx.fillStyle = "#000"; dctx.fillRect(0, 0, 280, 280);
+  bctx.fillStyle = "#000"; bctx.fillRect(0, 0, 280, 280);
+}
+resetCanvases();
+
+function seg(ctx, color, x0, y0, x1, y1) {
+  ctx.strokeStyle = color; ctx.lineWidth = 2 * R; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+}
+
+// preprocessing (same steps as preprocess.py)
+function preprocess(src) {
+  const W = src.width, H = src.height;
+  const d = src.getContext("2d").getImageData(0, 0, W, H).data;
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (d[(y * W + x) * 4] > 0) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+
+  // crop and fit into a 20x20 box, keeping aspect ratio, centered in 28x28
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  const scale = 20 / Math.max(w, h);
+  const nw = Math.max(1, Math.round(w * scale)), nh = Math.max(1, Math.round(h * scale));
+  const tmp = document.createElement("canvas");
+  tmp.width = 28; tmp.height = 28;
+  const t = tmp.getContext("2d");
+  t.fillStyle = "#000"; t.fillRect(0, 0, 28, 28);
+  t.imageSmoothingEnabled = true; t.imageSmoothingQuality = "high";
+  t.drawImage(src, x0, y0, w, h, Math.floor((28 - nw) / 2), Math.floor((28 - nh) / 2), nw, nh);
+
+  const px = t.getImageData(0, 0, 28, 28).data;
+  const arr = new Float32Array(784);
+  let total = 0, cy = 0, cx = 0;
+  for (let i = 0; i < 784; i++) {
+    const v = px[i * 4] / 255;
+    arr[i] = v; total += v;
+    cy += v * Math.floor(i / 28); cx += v * (i % 28);
+  }
+  if (total === 0) return null;
+  cy /= total; cx /= total;
+
+  // shift so the center of mass sits at the center, like MNIST
+  const dy = Math.round(13.5 - cy), dx = Math.round(13.5 - cx);
+  const out = new Float32Array(784);
+  for (let y = 0; y < 28; y++) {
+    for (let x = 0; x < 28; x++) {
+      out[((y + dy + 28) % 28) * 28 + ((x + dx + 28) % 28)] = arr[y * 28 + x];
+    }
+  }
+  return out;
+}
+
+// model
+let session = null;
+async function init() {
+  try {
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+    ort.env.wasm.numThreads = 1;
+    session = await ort.InferenceSession.create("model.onnx", { executionProviders: ["wasm"] });
+    setStatus("> model loaded :: draw a digit");
+  } catch (err) {
+    console.error(err);
+    setStatus("> failed to load model: " + err.message + " (open it over http, not file://)");
+  }
+}
+
+function softmax(z) {
+  const m = Math.max(...z);
+  const e = Array.from(z, (v) => Math.exp(v - m));
+  const s = e.reduce((a, b) => a + b, 0);
+  return e.map((v) => v / s);
+}
+
+let busy = false, dirty = false, gen = 0;
+async function update() {
+  if (!session) return;
+  if (busy) { dirty = true; return; }
+  busy = true;
+  try {
+    do {
+      dirty = false;
+      const myGen = gen;
+      const arr = preprocess(buf);
+      if (!arr) continue;
+      const x = new Float32Array(784);
+      for (let i = 0; i < 784; i++) x[i] = (arr[i] - MEAN) / STD;
+      const out = await session.run({ input: new ort.Tensor("float32", x, [1, 1, 28, 28]) });
+      if (myGen !== gen) continue;   // canvas was cleared while the model was running
+      render(arr, softmax(out.logits.data), out.a1.data, out.a2.data);
+    } while (dirty);
+  } catch (err) {
+    console.error(err);
+    setStatus("> inference error: " + err.message);
+  }
+  busy = false;
+}
+
+// rendering 
+function drawMaps(canvas, data, n, h, w, rows, cols) {
+  const pad = 1;
+  canvas.width = cols * (w + pad) + pad;
+  canvas.height = rows * (h + pad) + pad;
+  canvas.style.width = canvas.width * 2 + "px";
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;   // opaque black background
+  for (let k = 0; k < n; k++) {
+    const base = k * h * w;
+    let m = 1e-6;
+    for (let i = 0; i < h * w; i++) if (data[base + i] > m) m = data[base + i];   // per-map normalization
+    const oy = pad + Math.floor(k / cols) * (h + pad), ox = pad + (k % cols) * (w + pad);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const g = Math.round(Math.min(1, data[base + y * w + x] / m) * 255);
+        const j = ((oy + y) * canvas.width + (ox + x)) * 4;
+        img.data[j] = g * 0.1; img.data[j + 1] = g; img.data[j + 2] = g * 0.2;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function render(arr, probs, a1, a2) {
+  const pctx = $("prev").getContext("2d");
+  const img = pctx.createImageData(28, 28);
+  for (let i = 0; i < 784; i++) {
+    const g = Math.round(arr[i] * 255);
+    img.data[i * 4] = g * 0.1; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = g * 0.2;
+    img.data[i * 4 + 3] = 255;
+  }
+  pctx.putImageData(img, 0, 0);
+
+  let best = 0;
+  for (let i = 1; i < 10; i++) if (probs[i] > probs[best]) best = i;
+  $("digit").textContent = best;
+  $("conf").textContent = "CONF " + (probs[best] * 100).toFixed(1) + "%";
+
+  $("bars").innerHTML = probs.map((p, i) => {
+    const n = Math.round(p * 20);
+    const line = i + " " + "█".repeat(n) + "░".repeat(20 - n) + " " + (p * 100).toFixed(1).padStart(5) + "%";
+    return i === best ? `<span class="best">${line}</span>` : line;
+  }).join("\n");
+
+  drawMaps($("m1"), a1, 32, 28, 28, 4, 8);
+  drawMaps($("m2"), a2, 64, 14, 14, 8, 8);
+  setStatus(`> inference ok :: class=${best} p=${probs[best].toFixed(3)}`);
+}
+
+// input
+let last = null;
+const pos = (e) => {
+  const r = drawC.getBoundingClientRect();
+  return [(e.clientX - r.left) * 280 / r.width, (e.clientY - r.top) * 280 / r.height];
+};
+drawC.addEventListener("pointerdown", (e) => {
+  drawC.setPointerCapture(e.pointerId);
+  last = pos(e);
+  seg(dctx, "#33ff33", ...last, ...last);
+  seg(bctx, "#ffffff", ...last, ...last);
+  update();
+});
+drawC.addEventListener("pointermove", (e) => {
+  if (!last) return;
+  const p = pos(e);
+  seg(dctx, "#33ff33", ...last, ...p);
+  seg(bctx, "#ffffff", ...last, ...p);
+  last = p;
+  update();
+});
+const stop = () => { last = null; };
+drawC.addEventListener("pointerup", stop);
+drawC.addEventListener("pointercancel", stop);
+
+function clearAll() {
+  gen++;
+  resetCanvases();
+  $("prev").getContext("2d").clearRect(0, 0, 28, 28);
+  $("digit").textContent = "_";
+  $("conf").textContent = "CONF --";
+  $("bars").textContent = "";
+  for (const id of ["m1", "m2"]) {
+    const c = $(id);
+    c.getContext("2d").clearRect(0, 0, c.width, c.height);
+  }
+  setStatus("> buffer cleared");
+}
+$("clear").addEventListener("click", clearAll);
+document.addEventListener("keydown", (e) => { if (e.key === "c" || e.key === "C") clearAll(); });
+
+init();
+</script>
+</body>
+</html>
