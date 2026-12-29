@@ -13,11 +13,14 @@ from preprocess import preprocess
 from theme import BG, DIM, FG, FONT, SCAN, make_button, shade, shade_neg
 from viz import mosaic, to_green
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 CANVAS = 280 # drawing area in pixels
 R = 10 # brush radius
 CELL = 6 # screen pixels per MNIST pixel in the preview
-SAVE_DIR = "corrections"
+SAVE_DIR = os.path.join(HERE, "corrections")
 GW, GH = 1120, 700 # network graph canvas size
+TL_SHOW, TL_W, TL_H = 4, 71, 100 # stroke timeline: cards shown, card width, card height
 
 # name, shape label, nodes drawn, real size
 LAYERS = [
@@ -33,7 +36,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.model = Net()
-        self.model.load_state_dict(torch.load("mnist_cnn.pt", map_location="cpu"))
+        self.model.load_state_dict(torch.load(os.path.join(HERE, "mnist_cnn.pt"), map_location="cpu"))
         self.model.eval()
 
         root.title("MNIST_RECOGNIZER")
@@ -42,7 +45,7 @@ class App:
         root.bind("<F11>", lambda e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
         root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
 
-        # header 
+        # header
         tk.Label(root, text="> MNIST_RECOGNIZER.EXE", font=(FONT, 16, "bold"),
                  fg=FG, bg=BG).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 0))
         tk.Label(root, text="  cnn // pytorch // mnist", font=(FONT, 10),
@@ -65,21 +68,33 @@ class App:
                  font=(FONT, 9), fg=DIM, bg=BG, wraplength=CANVAS,
                  justify="left").pack(anchor="w", pady=(4, 0))
 
+        # stroke timeline: one card per finished stroke
+        tk.Label(left, text="[ STROKE TIMELINE ]", font=(FONT, 10, "bold"),
+                 fg=FG, bg=BG).pack(anchor="w", pady=(14, 2))
+        self.tl = tk.Canvas(left, width=TL_SHOW * TL_W, height=TL_H, bg=BG,
+                            highlightthickness=0)
+        self.tl.pack(anchor="w")
+        tk.Label(left, text="what the network saw after each stroke", font=(FONT, 9),
+                 fg=DIM, bg=BG).pack(anchor="w")
+
         self.img = Image.new("L", (CANVAS, CANVAS), 0)
         self.draw = ImageDraw.Draw(self.img)
         self.last = None
-        self.cur = None# last preprocessed 28x28 array, used when saving a sample
+        self.cur = None # last preprocessed 28x28 array, used when saving a sample
+        self.cur_probs = None # probabilities for the current drawing
+        self.strokes = [] # one (28x28 array, probabilities) per finished stroke
+        self.tl_imgs = []
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.paint)
-        self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "last", None))
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Button-3>", lambda e: self.clear())
         root.bind("<c>", lambda e: self.clear())
         root.bind("<a>", lambda e: self.attack())
         for d in "0123456789":
             root.bind(d, lambda e, d=d: self.save_sample(int(d)))
 
-        # right: output 
+        # right: output
         right = tk.Frame(root, bg=BG)
         right.grid(row=2, column=1, padx=(0, 16), pady=12, sticky="n")
         tk.Label(right, text="[ OUTPUT ]", font=(FONT, 11, "bold"), fg=FG, bg=BG).pack(anchor="w")
@@ -135,7 +150,7 @@ class App:
         self.fm2 = tk.Label(fm, bg=BG, bd=0)
         self.fm2.grid(row=1, column=1, sticky="nw", padx=(16, 0))
 
-        # network graph (right side, rows 2-3) 
+        # network graph (right side, rows 2-3)
         self.build_graph()
 
         # status line with blinking cursor
@@ -161,6 +176,10 @@ class App:
         self.last = (x, y)
         self.predict()
 
+    def on_release(self, _):
+        self.last = None
+        self.record_stroke()
+
     def clear(self):
         self.canvas.delete("stroke")
         self.draw.rectangle([0, 0, CANVAS, CANVAS], fill=0)
@@ -175,6 +194,9 @@ class App:
         self.fm2.config(image="")
         self.reset_graph()
         self.cur = None
+        self.strokes = []
+        self.cur_probs = None
+        self.tl.delete("all")
         self.msg = "> buffer cleared"
 
     def save_sample(self, label):
@@ -187,7 +209,39 @@ class App:
         Image.fromarray((self.cur * 255).astype(np.uint8)).save(os.path.join(folder, name))
         total = sum(len(files) for _, _, files in os.walk(SAVE_DIR))
         self.clear()
-        self.msg = f"> saved as '{label}' :: {total} samples in {SAVE_DIR}/"
+        self.msg = f"> saved as '{label}' :: {total} samples in corrections/"
+
+    # stroke timeline
+    def record_stroke(self):
+        if self.cur is None or self.cur_probs is None:
+            return
+        self.strokes.append((self.cur.copy(), self.cur_probs.copy()))
+        self.draw_timeline()
+
+    def draw_timeline(self):
+        self.tl.delete("all")
+        self.tl_imgs = [] # keep references, or Tk drops the images
+        shown = self.strokes[-TL_SHOW:]
+        first = len(self.strokes) - len(shown)
+        for k, (arr, probs) in enumerate(shown):
+            idx = first + k
+            best = int(probs.argmax())
+            conf = float(probs[best])
+            changed = idx > 0 and int(self.strokes[idx - 1][1].argmax()) != best
+
+            x0 = k * TL_W
+            mid = x0 + (TL_W - 2) // 2
+            self.tl.create_rectangle(x0, 0, x0 + TL_W - 2, TL_H - 1,
+                                     outline=FG if changed else DIM,
+                                     width=2 if changed else 1)
+            img = ImageTk.PhotoImage(to_green(arr, 2))
+            self.tl_imgs.append(img)
+            self.tl.create_image(mid, 4, image=img, anchor="n")
+            self.tl.create_text(mid, 68, text=f"S{idx + 1}", fill=DIM, font=(FONT, 8))
+            self.tl.create_text(mid, 82, text=f"{best} {conf * 100:.0f}%", fill=FG,
+                                font=(FONT, 11, "bold"))
+            self.tl.create_rectangle(x0 + 6, TL_H - 9, x0 + 6 + (TL_W - 14) * conf, TL_H - 5,
+                                     fill=FG, outline="")
 
     # inference
     def predict(self):
@@ -195,7 +249,7 @@ class App:
         if arr is None:
             return
         self.cur = arr
-        self.infer(arr)
+        self.cur_probs = self.infer(arr)
 
     def infer(self, arr):
         x = torch.from_numpy((arr - 0.1307) / 0.3081).float()[None, None]
@@ -251,7 +305,7 @@ class App:
                                    fill=DIM, font=(FONT, 9))
 
         # edges first, so the nodes are drawn on top of them
-        self.edges = []   # edges[p][i][j]: node i of layer p -> node j of layer p+1
+        self.edges = [] # edges[p][i][j]: node i of layer p, node j of layer p+1
         for p in range(len(LAYERS) - 1):
             grid = []
             for (x1, y1) in self.pos[p]:
@@ -279,7 +333,7 @@ class App:
 
     def show_graph(self, a1, a2, probs):
         with torch.no_grad():
-            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy() # 128
+            h = F.relu(self.model.fc1(F.max_pool2d(a2, 2).flatten(1)))[0].numpy()  # 128
         c1 = a1[0].mean(dim=(1, 2)).numpy() # 32 values: mean activation per filter
         c2 = a2[0].mean(dim=(1, 2)).numpy() # 64
 
@@ -295,7 +349,7 @@ class App:
             probs,
         ]
 
-        # edge strengths: signal strength, except FC1 to OUTPUT which uses real weights
+        # edge strengths: signal strength, except FC1 -> OUTPUT which uses real weights
         mats = [np.outer(acts[p], acts[p + 1]) for p in range(3)]
         W = self.model.fc2.weight.detach().numpy() # 10 x 128
         mats.append(h[i3][:, None] * W[:, i3].T) # 16 x 10, signed

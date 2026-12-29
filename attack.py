@@ -8,7 +8,7 @@ def fgsm(model, arr, eps):
     """arr: 28x28 float array in 0..1. Returns (adversarial array, original predicted class)."""
     x = torch.from_numpy(arr).float()[None, None].clone().requires_grad_(True)
     out = model((x - MEAN) / STD)
-    label = out.argmax(1)                              # attack away from the model's own answer
+    label = out.argmax(1) # attack away from the model's own answer
     loss = F.cross_entropy(out, label)
     (g,) = torch.autograd.grad(loss, x)
     adv = (x + eps * g.sign()).clamp(0, 1)

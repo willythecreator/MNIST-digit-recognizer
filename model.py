@@ -16,8 +16,8 @@ class Net(nn.Module):
         self.drop = nn.Dropout(0.3)
 
     def forward(self, x, return_maps=False):
-        a1 = F.relu(self.bn1(self.conv1(x)))                    # 32 x 28 x 28
-        a2 = F.relu(self.bn2(self.conv2(F.max_pool2d(a1, 2))))  # 64 x 14 x 14
+        a1 = F.relu(self.bn1(self.conv1(x))) # 32 x 28 x 28
+        a2 = F.relu(self.bn2(self.conv2(F.max_pool2d(a1, 2)))) # 64 x 14 x 14
         x = F.max_pool2d(a2, 2)
         out = self.fc2(self.drop(F.relu(self.fc1(x.flatten(1)))))
         if return_maps:

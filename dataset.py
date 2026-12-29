@@ -15,9 +15,9 @@ class RandomThickness:
     def __call__(self, img):
         r = random.random()
         if r < 0.25:
-            return img.filter(ImageFilter.MaxFilter(3))   # thicker
+            return img.filter(ImageFilter.MaxFilter(3)) # thicker
         if r < 0.40:
-            return img.filter(ImageFilter.MinFilter(3))   # thinner
+            return img.filter(ImageFilter.MinFilter(3)) # thinner
         return img
 
 
@@ -30,7 +30,7 @@ def load_corrections(folder="corrections"):
             ys.append(label)
     if not xs:
         return None, None
-    x = torch.from_numpy(np.stack(xs))[:, None]      # N x 1 x 28 x 28
+    x = torch.from_numpy(np.stack(xs))[:, None] # N x 1 x 28 x 28
     y = torch.tensor(ys)
     return (x - MEAN) / STD, y
 
